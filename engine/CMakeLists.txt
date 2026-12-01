@@ -40,6 +40,15 @@ set(THORVG ${THIRD_PARTY}/thorvg_src)
 set(SKIA ${THIRD_PARTY}/skia_src)
 set(ABSENT_MOTION ${THIRD_PARTY}/AbsentMotion/app/src/main/cpp)
 set(IRIS ${THIRD_PARTY}/iris)
+if(WIN32)
+  set(ANGLE_TRANSLATOR_LIBRARY ${THIRD_PARTY}/angle_src/out/translator/angle_translator.lib)
+  set(SPIRV_TOOLS_LIBRARY ${FILAMENT}/out/wgpu/third_party/spirv-tools/source/SPIRV-Tools.lib)
+  set(SPIRV_TOOLS_OPT_LIBRARY ${FILAMENT}/out/wgpu/third_party/spirv-tools/source/opt/SPIRV-Tools-opt.lib)
+else()
+  set(ANGLE_TRANSLATOR_LIBRARY ${THIRD_PARTY}/angle_src/out/translator/angle_translator.a)
+  set(SPIRV_TOOLS_LIBRARY ${FILAMENT}/out/wgpu/third_party/spirv-tools/source/libSPIRV-Tools.a)
+  set(SPIRV_TOOLS_OPT_LIBRARY ${FILAMENT}/out/wgpu/third_party/spirv-tools/source/opt/libSPIRV-Tools-opt.a)
+endif()
 
 # Where the libraries the engine links come from: Homebrew's on a Mac (Brewfile); on Windows GStreamer's official
 # MSVC installer (GSTREAMER, with its pkg-config, libass) and vcpkg's x64-windows (LIBRARIES: SQLite with its session
@@ -116,16 +125,20 @@ add_library(video_cv OBJECT media/video_cv.cpp)
 target_include_directories(video_cv PRIVATE ${IRIS}/opencv_out/include/opencv4)
 
 # Shaders turned into WGSL by Filament's glslang and Dawn's Tint (ISF's GLSL, AviUtl2's HLSL).
+add_library(angle_translation OBJECT community/glsl/angle_translate.cpp)
 add_library(glsl_frontend OBJECT community/glsl/glsl_frontend.cpp)
 add_library(isf_translation OBJECT community/isf/isf.cpp community/isf/isf_compile.cpp community/isf/isf_head.cpp community/isf/isf_translate.cpp community/isf/wgsl_frontend.cpp)
 add_library(aviutl_translation OBJECT community/aviutl/aviutl.cpp)
 target_compile_definitions(aviutl_translation PRIVATE ENABLE_HLSL)
-foreach(translation glsl_frontend isf_translation aviutl_translation)
+foreach(translation angle_translation glsl_frontend isf_translation aviutl_translation)
   target_compile_definitions(${translation} PRIVATE TINT_BUILD_SPV_READER=1 TINT_BUILD_WGSL_WRITER=1 TINT_BUILD_WGSL_READER=1)
   target_include_directories(${translation} PRIVATE
   ${FILAMENT}/third_party/libassimp/contrib/rapidjson/include ${SQLITE_INCLUDE}
   ${FILAMENT}/third_party/glslang ${FILAMENT}/third_party/spirv-tools/include ${FILAMENT}/libs/filamat/src
-  ${FILAMENT}/third_party/dawn ${FILAMENT}/third_party/dawn/include ${FILAMENT}/out/wgpu/third_party/dawn/gen)
+  ${FILAMENT}/third_party/dawn ${FILAMENT}/third_party/dawn/include ${FILAMENT}/out/wgpu/third_party/dawn/gen
+  ${THIRD_PARTY}/angle_src/include ${THIRD_PARTY}/angle_src/src
+  ${THIRD_PARTY}/angle_src/src/common/base
+  ${THIRD_PARTY}/angle_src/src/common/third_party/xxhash/src)
 endforeach()
 
 # ---- Other projects' libraries, each named once and linked by the module that uses it.
@@ -323,13 +336,21 @@ add_library(motolii_community_sites STATIC
 target_link_libraries(motolii_community_sites PUBLIC motolii_flags motolii_base motolii_community_glsl motolii_community_subtitles)
 target_link_libraries(motolii_community_sites PUBLIC PkgConfig::GSTREAMER)   # adapter_net.cpp fetches with GLib
 
+# ANGLE's WebGL shader translator, kept separate from the ISF glslang frontend.
+add_library(motolii_angle_translate STATIC $<TARGET_OBJECTS:angle_translation>)
+target_include_directories(motolii_angle_translate PUBLIC ${THIRD_PARTY}/angle_src/include)
+target_link_libraries(motolii_angle_translate PUBLIC motolii_flags filament_libraries
+  ${ANGLE_TRANSLATOR_LIBRARY}
+  ${SPIRV_TOOLS_LIBRARY} ${SPIRV_TOOLS_OPT_LIBRARY})
+
 # Adapter: three code run as it is.
 add_library(motolii_community_three STATIC
   community/three/solid_three.cpp
   community/three/three_isf.cpp
+  community/three/three_material.cpp
   community/three/tsl_each.cpp
   community/three/tsl_shelf.cpp)
-target_link_libraries(motolii_community_three PUBLIC motolii_flags motolii_base motolii_shelf motolii_community_glsl motolii_community_quickjs)
+target_link_libraries(motolii_community_three PUBLIC motolii_flags motolii_base motolii_shelf motolii_angle_translate motolii_community_quickjs)
 
 # Adapter: isf code run as it is.
 add_library(motolii_community_isf STATIC $<TARGET_OBJECTS:isf_translation>)
@@ -399,7 +420,7 @@ target_link_libraries(motolii_community_hydra PUBLIC motolii_flags motolii_base 
 add_library(motolii_community_p5js STATIC
   community/p5js/adapter_p5_shader.cpp
   community/p5js/p5_material.cpp)
-target_link_libraries(motolii_community_p5js PUBLIC motolii_flags motolii_base motolii_community_glsl motolii_community_sites motolii_community_hydra)
+target_link_libraries(motolii_community_p5js PUBLIC motolii_flags motolii_base motolii_angle_translate motolii_community_glsl motolii_community_sites motolii_community_hydra)
 
 # Video, sound and MIDI, on GStreamer.
 add_library(motolii_media STATIC
@@ -654,6 +675,11 @@ foreach(module IN LISTS modules)
   set(headers_of_${module} ${headers})
 endforeach()
 
+# angle_translate.h stays in community/glsl while its target is separate; give
+# it to the ANGLE target so that target's view need not include the frontend.
+list(REMOVE_ITEM headers_of_motolii_community_glsl community/glsl/angle_translate.h)
+list(APPEND headers_of_motolii_angle_translate community/glsl/angle_translate.h)
+
 foreach(module IN LISTS modules)
   set(todo ${module})
   set(reach "")
@@ -721,7 +747,7 @@ endforeach()
 # The sources that carry flags of their own are compiled for the module that links their objects.
 foreach(pair thorvg_path_operators:motolii_stage_canvas skia_path_operations:motolii_stage_canvas
     absent_motion:motolii_community_absent_motion video_flash_check:motolii_media video_cv:motolii_media
-    glsl_frontend:motolii_community_glsl isf_translation:motolii_community_isf aviutl_translation:motolii_community_aviutl)
+    angle_translation:motolii_angle_translate glsl_frontend:motolii_community_glsl isf_translation:motolii_community_isf aviutl_translation:motolii_community_aviutl)
   string(REPLACE ":" ";" pair ${pair})
   list(GET pair 0 objects)
   list(GET pair 1 owner)
@@ -805,12 +831,16 @@ if(BUILD_TESTING)
   foreach(folder base core shelf motion media preview stage entry)
     motolii_module_tests(motolii_${folder} ${folder}/*_test.cpp)
   endforeach()
-  foreach(folder absent_motion after_effects after_effects_plugin aviutl glsl hydra isf jolt p5js playcanvas quickjs script_runner sites three worker)
+  foreach(folder absent_motion after_effects after_effects_plugin aviutl hydra isf jolt p5js playcanvas quickjs script_runner sites three worker)
     motolii_module_tests(motolii_community_${folder} community/${folder}/*_test.cpp)
   endforeach()
   if(TARGET motolii_community_worker_test)
     add_dependencies(motolii_community_worker_test motolii_webgpu_worker)
   endif()
+  motolii_module_tests(motolii_angle_translate community/glsl/angle_translate_test.cpp)
+  target_include_directories(motolii_angle_translate_test PRIVATE
+    ${FILAMENT}/third_party/dawn ${FILAMENT}/third_party/dawn/include ${FILAMENT}/out/wgpu/third_party/dawn/gen)
+  target_compile_definitions(motolii_angle_translate_test PRIVATE TINT_BUILD_WGSL_READER=1)
   foreach(folder render canvas effects layer_effects)
     motolii_module_tests(motolii_stage_${folder} stage/${folder}/*_test.cpp)
   endforeach()

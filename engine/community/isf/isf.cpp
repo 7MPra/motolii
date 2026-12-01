@@ -27,6 +27,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <map>
 #include <mutex>
 #include <sstream>
 
@@ -171,9 +172,10 @@ std::string isf_file(const std::string& asked) {
   // (engine/community/quickjs/ script.h).
   const std::string file = fx_source(asked);
   const bool isTgpu = tgpu_is(file);
-  // A three.js effect is converted to ISF first (three_isf.cpp); a TypeGPU
-  // `.tgpu.js` module compiles directly to WGSL via QuickJS (tgpu_compile.cpp).
-  if (std::filesystem::path(file).extension() != ".fs" && !three_is(file) &&
+  const bool isThree = three_is(file);
+  // Three.js and TypeGPU effects compile directly to WGSL; ISF stays on its
+  // own glslang lane below.
+  if (std::filesystem::path(file).extension() != ".fs" && !isThree &&
       !isTgpu)
     return file;
   std::error_code missing;
@@ -233,27 +235,20 @@ std::string isf_file(const std::string& asked) {
     return true;
   };
   std::string why;
-  if (isTgpu) {
-    const std::string wgsl = tgpu_compile_wgsl(file, why);
+  if (isTgpu || isThree) {
+    const std::string wgsl =
+        isTgpu ? tgpu_compile_wgsl(file, why) : three_wgsl(file, why);
     if (wgsl.empty()) {
-      std::fprintf(stderr, "the TypeGPU effect %s is not taken: %s\n",
-                   file.c_str(), why.substr(0, 600).c_str());
+      std::fprintf(stderr, "the %s effect %s is not taken: %s\n",
+                   isTgpu ? "TypeGPU" : "three.js", file.c_str(),
+                   why.substr(0, 600).c_str());
       return built[key] = isf_fallback(file, why);
     }
     if (!writeCached(wgsl))
       return isf_fallback(file, "could not write shader cache");
     return built[key] = isf_built(file, out);
   }
-  std::string text = read_text(file);
-  if (std::filesystem::path(file).extension() == ".js") {
-    const std::string isf = three_isf(file, why);
-    if (isf.empty()) {
-      std::fprintf(stderr, "the three.js effect %s is not taken: %s\n",
-                   file.c_str(), why.substr(0, 600).c_str());
-      return built[key] = isf_fallback(file, why);
-    }
-    text = isf;
-  }
+  const std::string text = read_text(file);
   const std::string stem = std::filesystem::path(file).stem().generic_string();
   // The file's own vertex shader, if there is one beside it.
   const std::string vertex =
